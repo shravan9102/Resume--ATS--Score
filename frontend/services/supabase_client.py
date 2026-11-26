@@ -108,7 +108,10 @@ def get_client() -> Optional[Client]:
         )
 
     except Exception as exc:
-        logger.exception("Supabase client initialization failed: %s", exc)
+        logger.exception(
+            "Supabase client initialization failed: %s",
+            exc
+        )
         return None
 
 
@@ -238,7 +241,10 @@ def google_oauth_url() -> Dict[str, Any]:
         return {"url": response.url}
 
     except Exception as exc:
-        logger.exception("Google OAuth URL generation failed: %s", exc)
+        logger.exception(
+            "Google OAuth URL generation failed: %s",
+            exc
+        )
         return {"error": _humanize(exc)}
 
 
@@ -250,10 +256,7 @@ def exchange_code_for_session(
     auth_code: str
 ) -> Dict[str, Any]:
     """
-    Exchange the OAuth authorization code for a session.
-
-    Supabase Python SDK v2 handles the stored PKCE
-    verifier internally.
+    Exchange OAuth authorization code for a session.
     """
 
     client, error = _get_configured_client()
@@ -265,9 +268,10 @@ def exchange_code_for_session(
         return {"error": "Missing OAuth authorization code."}
 
     try:
-        response = client.auth.exchange_code_for_session(
-            auth_code
-        )
+        # FIX: Pass a dictionary instead of a string.
+        response = client.auth.exchange_code_for_session({
+            "auth_code": auth_code
+        })
 
         if not response.session or not response.user:
             return {
@@ -280,7 +284,10 @@ def exchange_code_for_session(
         )
 
     except Exception as exc:
-        logger.exception("OAuth code exchange failed: %s", exc)
+        logger.exception(
+            "OAuth code exchange failed: %s",
+            exc
+        )
         return {"error": _humanize(exc)}
 
 
