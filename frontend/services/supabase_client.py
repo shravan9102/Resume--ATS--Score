@@ -1,149 +1,340 @@
+
 import os
 import logging
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
 import streamlit as st
 from supabase import Client, create_client
 
-logger = logging.getLogger('ats_resume_scorer')
+logger = logging.getLogger("ats_resume_scorer")
 
+
+# --------------------------------------------------
+# Load environment variables
+# --------------------------------------------------
 
 try:
     from dotenv import load_dotenv
-    load_dotenv(Path(__file__).resolve().parents[2] / '.env')
+
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    load_dotenv(env_path)
+
 except ImportError:
     pass
 
 
-def _secret(key: str, section: str = 'supabase') -> str:
-    """Read from env first, then fall back to st.secrets[section][key]."""
-    val = os.getenv(key, '')
-    if val:
-        return val
+# --------------------------------------------------
+# Read secrets from environment or Streamlit secrets
+# --------------------------------------------------
+
+def _secret(key: str, section: str = "supabase") -> str:
+    """
+    Read configuration in this order:
+    1. Environment variables
+    2. Streamlit secrets section
+    3. Top-level Streamlit secrets
+    """
+
+    value = os.getenv(key, "")
+
+    if value:
+        return str(value).strip()
+
     try:
-        return st.secrets[section][key]
-    except (KeyError, FileNotFoundError, AttributeError):
-        return ''
+        if section in st.secrets:
+            value = st.secrets[section].get(key, "")
+
+            if value:
+                return str(value).strip()
+
+        value = st.secrets.get(key, "")
+
+        if value:
+            return str(value).strip()
+
+    except Exception as exc:
+        logger.debug("Unable to read secret %s: %s", key, exc)
+
+    return ""
 
 
-SUPABASE_URL = _secret('SUPABASE_URL')
-SUPABASE_ANON_KEY = _secret('SUPABASE_ANON_KEY')
+# --------------------------------------------------
+# Supabase configuration
+# --------------------------------------------------
+
+SUPABASE_URL = _secret("SUPABASE_URL")
+SUPABASE_ANON_KEY = _secret("SUPABASE_ANON_KEY")
 
 OAUTH_REDIRECT_URL = (
-    os.getenv('AUTH_REDIRECT_URL')
-    or _secret('redirect_uri', 'google_oauth')
-    or 'http://localhost:8501'
+    os.getenv("AUTH_REDIRECT_URL")
+    or _secret("redirect_uri", "google_oauth")
+    or "http://localhost:8501"
 )
 
 
-def _missing_config() -> str | None:
-    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
-        return 'Supabase is not configured — set SUPABASE_URL and SUPABASE_ANON_KEY in .env or .streamlit/secrets.toml'
+# --------------------------------------------------
+# Configuration validation
+# --------------------------------------------------
+
+def _missing_config() -> Optional[str]:
+
+    if not SUPABASE_URL:
+        return "Missing SUPABASE_URL configuration."
+
+    if not SUPABASE_ANON_KEY:
+        return "Missing SUPABASE_ANON_KEY configuration."
+
     return None
 
 
+# --------------------------------------------------
+# Create cached Supabase client
+# --------------------------------------------------
+
 @st.cache_resource
-def get_client() -> Client | None:
-    """Cached singleton — preserves PKCE state across Streamlit reruns."""
+def get_client() -> Optional[Client]:
+    """
+    Create one cached Supabase client.
+    """
+
     if _missing_config():
         return None
-    return create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
 
+    try:
+        return create_client(
+            SUPABASE_URL,
+            SUPABASE_ANON_KEY
+        )
+
+    except Exception as exc:
+        logger.exception("Supabase client initialization failed: %s", exc)
+        return None
+
+
+def _get_configured_client():
+    """
+    Return a valid client or an error message.
+    """
+
+    error = _missing_config()
+
+    if error:
+        return None, error
+
+    client = get_client()
+
+    if client is None:
+        return None, "Unable to initialize Supabase client."
+
+    return client, None
+
+
+# --------------------------------------------------
+# Session response helper
+# --------------------------------------------------
 
 def _session_dict(session, user) -> Dict[str, Any]:
+
     return {
-        'access_token':  session.access_token,
-        'refresh_token': session.refresh_token,
-        'user_id':       user.id,
-        'email':         user.email,
+        "access_token": session.access_token,
+        "refresh_token": session.refresh_token,
+        "user_id": user.id,
+        "email": user.email,
     }
 
 
-def sign_in_with_password(email: str, password: str) -> Dict[str, Any]:
-    err = _missing_config()
-    if err:
-        return {'error': err}
+# --------------------------------------------------
+# Sign in with email and password
+# --------------------------------------------------
+
+def sign_in_with_password(
+    email: str,
+    password: str
+) -> Dict[str, Any]:
+
+    client, error = _get_configured_client()
+
+    if error:
+        return {"error": error}
+
     try:
-        resp = get_client().auth.sign_in_with_password(
-            {'email': email, 'password': password}
+        response = client.auth.sign_in_with_password({
+            "email": email,
+            "password": password
+        })
+
+        if not response.session or not response.user:
+            return {"error": "Invalid email or password."}
+
+        return _session_dict(
+            response.session,
+            response.user
         )
-        if not resp.session or not resp.user:
-            return {'error': 'Invalid credentials'}
-        return _session_dict(resp.session, resp.user)
+
     except Exception as exc:
-        logger.warning(f'sign_in_with_password failed: {exc}')
-        return {'error': _humanize(exc)}
+        logger.exception("Sign-in failed: %s", exc)
+        return {"error": _humanize(exc)}
 
 
-def sign_up_with_password(email: str, password: str) -> Dict[str, Any]:
-    err = _missing_config()
-    if err:
-        return {'error': err}
+# --------------------------------------------------
+# Sign up with email and password
+# --------------------------------------------------
+
+def sign_up_with_password(
+    email: str,
+    password: str
+) -> Dict[str, Any]:
+
+    client, error = _get_configured_client()
+
+    if error:
+        return {"error": error}
+
     try:
-        resp = get_client().auth.sign_up({'email': email, 'password': password})
-        if resp.session and resp.user:
-            return _session_dict(resp.session, resp.user)
-        if resp.user:
-            return {'pending_confirmation': True, 'email': email}
-        return {'error': 'Sign-up failed'}
-    except Exception as exc:
-        logger.warning(f'sign_up failed: {exc}')
-        return {'error': _humanize(exc)}
+        response = client.auth.sign_up({
+            "email": email,
+            "password": password
+        })
 
+        if response.session and response.user:
+            return _session_dict(
+                response.session,
+                response.user
+            )
+
+        if response.user:
+            return {
+                "pending_confirmation": True,
+                "email": email
+            }
+
+        return {"error": "Sign-up failed."}
+
+    except Exception as exc:
+        logger.exception("Sign-up failed: %s", exc)
+        return {"error": _humanize(exc)}
+
+
+# --------------------------------------------------
+# Google OAuth URL
+# --------------------------------------------------
 
 def google_oauth_url() -> Dict[str, Any]:
-    err = _missing_config()
-    if err:
-        return {'error': err}
+
+    client, error = _get_configured_client()
+
+    if error:
+        return {"error": error}
+
     try:
-        resp = get_client().auth.sign_in_with_oauth({
-            'provider': 'google',
-            'options': {'redirect_to': OAUTH_REDIRECT_URL},
+        response = client.auth.sign_in_with_oauth({
+            "provider": "google",
+            "options": {
+                "redirect_to": OAUTH_REDIRECT_URL
+            }
         })
-        return {'url': resp.url}
+
+        return {"url": response.url}
+
     except Exception as exc:
-        logger.warning(f'oauth url generation failed: {exc}')
-        return {'error': _humanize(exc)}
+        logger.exception("Google OAuth URL generation failed: %s", exc)
+        return {"error": _humanize(exc)}
 
 
-def exchange_code_for_session(auth_code: str) -> Dict[str, Any]:
-    """Called once after the OAuth provider redirects back with `?code=...`."""
-    err = _missing_config()
-    if err:
-        return {'error': err}
-    client = get_client()
+# --------------------------------------------------
+# Exchange OAuth authorization code for session
+# --------------------------------------------------
+
+def exchange_code_for_session(
+    auth_code: str
+) -> Dict[str, Any]:
+    """
+    Exchange the OAuth authorization code for a session.
+
+    Supabase Python SDK v2 handles the stored PKCE
+    verifier internally.
+    """
+
+    client, error = _get_configured_client()
+
+    if error:
+        return {"error": error}
+
+    if not auth_code:
+        return {"error": "Missing OAuth authorization code."}
+
     try:
-        storage_key = f'{client.auth._storage_key}-code-verifier'
-        code_verifier = client.auth._storage.get_item(storage_key) or ''
-        resp = client.auth.exchange_code_for_session({
-            'auth_code': auth_code,
-            'code_verifier': code_verifier,
-            'redirect_to': OAUTH_REDIRECT_URL,
-        })
-        if not resp.session or not resp.user:
-            return {'error': 'OAuth exchange returned no session'}
-        return _session_dict(resp.session, resp.user)
-    except Exception as exc:
-        logger.warning(f'exchange_code_for_session failed: {exc}')
-        return {'error': _humanize(exc)}
+        response = client.auth.exchange_code_for_session(
+            auth_code
+        )
 
+        if not response.session or not response.user:
+            return {
+                "error": "OAuth exchange returned no session."
+            }
+
+        return _session_dict(
+            response.session,
+            response.user
+        )
+
+    except Exception as exc:
+        logger.exception("OAuth code exchange failed: %s", exc)
+        return {"error": _humanize(exc)}
+
+
+# --------------------------------------------------
+# Sign out
+# --------------------------------------------------
 
 def sign_out() -> None:
-    if _missing_config():
-        return
-    try:
-        get_client().auth.sign_out()
-    except Exception as exc:
-        logger.warning(f'sign_out failed: {exc}')
 
+    client, error = _get_configured_client()
+
+    if error:
+        logger.warning(error)
+        return
+
+    try:
+        client.auth.sign_out()
+
+    except Exception as exc:
+        logger.exception("Sign-out failed: %s", exc)
+
+
+# --------------------------------------------------
+# Convert technical errors into user-friendly messages
+# --------------------------------------------------
 
 def _humanize(exc: Exception) -> str:
-    msg = str(exc)
-    # supabase errors arrive as "<status>: {json blob}" — surface the human bit
-    if 'invalid_grant' in msg.lower() or 'invalid login' in msg.lower():
-        return 'Wrong email or password'
-    if 'user already registered' in msg.lower() or 'already been registered' in msg.lower():
-        return 'An account with this email already exists — try signing in'
-    if 'password should be at least' in msg.lower():
-        return 'Password too short (Supabase default is 6 characters)'
-    return msg
+
+    message = str(exc)
+    lower_message = message.lower()
+
+    if (
+        "invalid_grant" in lower_message
+        or "invalid login" in lower_message
+        or "invalid_credentials" in lower_message
+    ):
+        return "Wrong email or password."
+
+    if (
+        "user already registered" in lower_message
+        or "already been registered" in lower_message
+    ):
+        return (
+            "An account with this email already exists. "
+            "Please try signing in."
+        )
+
+    if "password should be at least" in lower_message:
+        return (
+            "Password is too short. "
+            "Supabase requires at least 6 characters by default."
+        )
+
+    if "email not confirmed" in lower_message:
+        return "Please confirm your email before signing in."
+
+    return message
